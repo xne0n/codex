@@ -2193,6 +2193,9 @@ async fn try_run_sampling_request(
                 if let Some(tool_future) = output_result.tool_future {
                     in_flight.push_back(tool_future);
                 }
+                for tool_future in output_result.extra_tool_futures {
+                    in_flight.push_back(tool_future);
+                }
                 if let Some(agent_message) = output_result.last_agent_message {
                     last_agent_message = Some(agent_message);
                 }

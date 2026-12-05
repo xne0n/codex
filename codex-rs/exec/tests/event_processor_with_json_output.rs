@@ -66,6 +66,7 @@ use codex_exec::PatchChangeKind;
 use codex_exec::ReasoningItem;
 use codex_exec::ThreadErrorEvent;
 use codex_exec::ThreadEvent;
+use codex_exec::TokenUsageEvent;
 use codex_exec::ThreadItemDetails;
 use codex_exec::ThreadStartedEvent;
 use codex_exec::TodoItem;
@@ -1254,7 +1255,14 @@ fn token_usage_update_is_emitted_on_turn_completion() {
     assert_eq!(
         usage_update,
         CollectedThreadEvents {
-            events: Vec::new(),
+            events: vec![ThreadEvent::TokenUsage(TokenUsageEvent {
+                context_tokens: 42,
+                context_window: Some(128_000),
+                output_tokens: 29,
+                input_tokens: 10,
+                reasoning_output_tokens: 7,
+                cached_input_tokens: 3,
+            })],
             status: CodexStatus::Running,
         }
     );

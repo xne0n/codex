@@ -131,6 +131,7 @@ pub use exec_events::ThreadEvent;
 pub use exec_events::ThreadItem as ExecThreadItem;
 pub use exec_events::ThreadItemDetails;
 pub use exec_events::ThreadStartedEvent;
+pub use exec_events::TokenUsageEvent;
 pub use exec_events::TodoItem;
 pub use exec_events::TodoListItem;
 pub use exec_events::TurnCompletedEvent;
@@ -1322,6 +1323,9 @@ fn should_process_notification(
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
         ServerNotification::ItemStarted(notification) => {
+            notification.thread_id == thread_id && notification.turn_id == turn_id
+        }
+        ServerNotification::AgentMessageDelta(notification) => {
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
         ServerNotification::ModelRerouted(notification) => {

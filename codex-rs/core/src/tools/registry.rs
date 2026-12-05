@@ -33,6 +33,7 @@ use codex_protocol::parse_command::ParsedCommand;
 use codex_protocol::protocol::EventMsg;
 use codex_rollout::state_db;
 use codex_shell_command::parse_command::parse_shell_script;
+use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSearchInfo;
 use codex_tools::ToolSpec;
@@ -248,6 +249,129 @@ pub(crate) fn override_tool_exposure(
     }
 
     Arc::new(ExposureOverride { handler, exposure })
+}
+
+/// Flatten a namespaced tool into a legacy `namespace__name` plain tool.
+///
+/// Local OSS models (and many Responses-compatible proxies) do not emit the
+/// Responses API `namespace` field on function calls. They call
+/// `mcp__server__tool` as a flat name instead. Remapping registration + model
+/// visibility to that flat name lets those models invoke MCP tools.
+pub(crate) fn flatten_namespaced_tool_for_oss(
+    handler: Arc<dyn CoreToolRuntime>,
+) -> Arc<dyn CoreToolRuntime> {
+    let tool_name = handler.tool_name();
+    let Some(namespace) = tool_name.namespace.as_deref() else {
+        return handler;
+    };
+
+    let flat_name = join_namespaced_tool_name(namespace, &tool_name.name);
+    Arc::new(FlatNamespaceOverride {
+        handler,
+        flat_name: ToolName::plain(flat_name),
+    })
+}
+
+fn join_namespaced_tool_name(namespace: &str, name: &str) -> String {
+    const DELIMITER: &str = "__";
+    let namespace = namespace.trim_end_matches('_');
+    let name = name.trim_start_matches('_');
+    format!("{namespace}{DELIMITER}{name}")
+}
+
+struct FlatNamespaceOverride {
+    handler: Arc<dyn CoreToolRuntime>,
+    flat_name: ToolName,
+}
+
+impl ToolExecutor<ToolInvocation> for FlatNamespaceOverride {
+    fn tool_name(&self) -> ToolName {
+        self.flat_name.clone()
+    }
+
+    fn spec(&self) -> ToolSpec {
+        match self.handler.spec() {
+            ToolSpec::Namespace(namespace) => {
+                let Some(ResponsesApiNamespaceTool::Function(mut tool)) =
+                    namespace.tools.into_iter().next()
+                else {
+                    // Fall back to the original namespaced spec if empty.
+                    return self.handler.spec();
+                };
+                tool.name = self.flat_name.name.clone();
+                if tool.description.trim().is_empty() && !namespace.description.trim().is_empty() {
+                    tool.description = namespace.description;
+                }
+                ToolSpec::Function(tool)
+            }
+            ToolSpec::Function(mut tool) => {
+                tool.name = self.flat_name.name.clone();
+                ToolSpec::Function(tool)
+            }
+            other => other,
+        }
+    }
+
+    fn exposure(&self) -> ToolExposure {
+        self.handler.exposure()
+    }
+
+    fn supports_parallel_tool_calls(&self) -> bool {
+        self.handler.supports_parallel_tool_calls()
+    }
+
+    fn search_info(&self) -> Option<ToolSearchInfo> {
+        self.handler.search_info()
+    }
+
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+        // Keep the inner handler's canonical namespaced identity for MCP routing
+        // metadata, but preserve the caller's flat tool_name on the invocation
+        // so hooks/telemetry match what the model called.
+        self.handler.handle(invocation)
+    }
+}
+
+impl CoreToolRuntime for FlatNamespaceOverride {
+    fn matches_kind(&self, payload: &ToolPayload) -> bool {
+        self.handler.matches_kind(payload)
+    }
+
+    fn waits_for_runtime_cancellation(&self) -> bool {
+        self.handler.waits_for_runtime_cancellation()
+    }
+
+    fn pre_tool_use_payload(&self, invocation: &ToolInvocation) -> Option<PreToolUsePayload> {
+        self.handler.pre_tool_use_payload(invocation)
+    }
+
+    fn post_tool_use_payload(
+        &self,
+        invocation: &ToolInvocation,
+        result: &dyn ToolOutput,
+    ) -> Option<PostToolUsePayload> {
+        self.handler.post_tool_use_payload(invocation, result)
+    }
+
+    fn with_updated_hook_input(
+        &self,
+        invocation: ToolInvocation,
+        updated_input: Value,
+    ) -> Result<ToolInvocation, FunctionCallError> {
+        self.handler
+            .with_updated_hook_input(invocation, updated_input)
+    }
+
+    fn telemetry_tags<'a>(
+        &'a self,
+        invocation: &'a ToolInvocation,
+    ) -> BoxFuture<'a, ToolTelemetryTags> {
+        self.handler.telemetry_tags(invocation)
+    }
+
+    fn create_diff_consumer(&self) -> Option<Box<dyn ToolArgumentDiffConsumer>> {
+        self.handler.create_diff_consumer()
+    }
 }
 
 struct ExposureOverride {

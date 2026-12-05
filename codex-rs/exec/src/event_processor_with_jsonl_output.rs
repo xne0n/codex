@@ -51,6 +51,7 @@ use crate::exec_events::TodoItem;
 use crate::exec_events::TodoListItem;
 use crate::exec_events::TurnCompletedEvent;
 use crate::exec_events::TurnFailedEvent;
+use crate::exec_events::TokenUsageEvent;
 use crate::exec_events::TurnStartedEvent;
 use crate::exec_events::Usage;
 use crate::exec_events::WebSearchItem;
@@ -59,6 +60,9 @@ pub struct EventProcessorWithJsonOutput {
     last_message_path: Option<PathBuf>,
     next_item_id: AtomicU64,
     raw_to_exec_item_id: HashMap<String, String>,
+    /// Cumulative visible text for agent messages that are still streaming,
+    /// keyed by the raw (core) item id.
+    streaming_agent_messages: HashMap<String, String>,
     running_todo_list: Option<RunningTodoList>,
     last_total_token_usage: Option<ThreadTokenUsage>,
     last_critical_error: Option<ThreadErrorEvent>,
@@ -84,6 +88,7 @@ impl EventProcessorWithJsonOutput {
             last_message_path,
             next_item_id: AtomicU64::new(0),
             raw_to_exec_item_id: HashMap::new(),
+            streaming_agent_messages: HashMap::new(),
             running_todo_list: None,
             last_total_token_usage: None,
             last_critical_error: None,
@@ -345,7 +350,15 @@ impl EventProcessorWithJsonOutput {
             return None;
         }
         match &item {
-            ThreadItem::AgentMessage { .. } | ThreadItem::Reasoning { .. } => {
+            ThreadItem::AgentMessage { .. } => {
+                // Reuse the streaming exec id when deltas were emitted so
+                // consumers can reconcile item.updated with item.completed;
+                // falls back to a fresh id when the message never streamed.
+                let raw_id = item.id().to_string();
+                self.streaming_agent_messages.remove(&raw_id);
+                Self::map_item_with_id(item, || self.completed_item_id(&raw_id))
+            }
+            ThreadItem::Reasoning { .. } => {
                 Self::map_item_with_id(item, || self.next_item_id())
             }
             other => {
@@ -468,6 +481,24 @@ impl EventProcessorWithJsonOutput {
                 }
                 CodexStatus::Running
             }
+            ServerNotification::AgentMessageDelta(notification) => {
+                // Stream cumulative snapshots as item.updated so JSONL
+                // consumers can render the reply as it is generated. A missed
+                // delta only stalls the snapshot; it cannot corrupt the text.
+                let raw_id = notification.item_id;
+                let buffer = self
+                    .streaming_agent_messages
+                    .entry(raw_id.clone())
+                    .or_default();
+                buffer.push_str(&notification.delta);
+                let snapshot = buffer.clone();
+                let item = ExecThreadItem {
+                    id: self.started_item_id(&raw_id),
+                    details: ThreadItemDetails::AgentMessage(AgentMessageItem { text: snapshot }),
+                };
+                events.push(ThreadEvent::ItemUpdated(ItemUpdatedEvent { item }));
+                CodexStatus::Running
+            }
             ServerNotification::ItemCompleted(notification) => {
                 if let Some(item) = self.map_completed_item_mut(notification.item) {
                     if let ThreadItemDetails::AgentMessage(AgentMessageItem { text }) =
@@ -495,10 +526,24 @@ impl EventProcessorWithJsonOutput {
             }
             ServerNotification::ModelVerification(_) => CodexStatus::Running,
             ServerNotification::ThreadTokenUsageUpdated(notification) => {
+                let last = notification.token_usage.last.clone();
+                let context_window = notification.token_usage.model_context_window;
                 self.last_total_token_usage = Some(notification.token_usage);
+                events.push(ThreadEvent::TokenUsage(TokenUsageEvent {
+                    context_tokens: last.total_tokens,
+                    context_window,
+                    output_tokens: last.output_tokens,
+                    input_tokens: last.input_tokens,
+                    reasoning_output_tokens: last.reasoning_output_tokens,
+                    cached_input_tokens: last.cached_input_tokens,
+                }));
                 CodexStatus::Running
             }
             ServerNotification::TurnCompleted(notification) => {
+                // Terminal for the turn: drop any partial streaming buffers.
+                // Items still mapped in raw_to_exec_item_id are finalized by
+                // reconcile_unfinished_started_items below.
+                self.streaming_agent_messages.clear();
                 if let Some(running) = self.running_todo_list.take() {
                     events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
                         item: ExecThreadItem {

@@ -55,6 +55,7 @@ use crate::tools::hosted_spec::create_web_search_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExposure;
 use crate::tools::registry::ToolRegistry;
+use crate::tools::registry::flatten_namespaced_tool_for_oss;
 use crate::tools::registry::override_tool_exposure;
 use crate::tools::router::ToolRouter;
 use crate::tools::router::ToolRouterParams;
@@ -248,6 +249,18 @@ fn build_model_visible_specs_and_registry(
         runtimes,
         hosted_specs,
     } = planned_tools;
+    // Local OSS catalogs set supports_search_tool=false. Those models typically
+    // cannot emit Responses API namespace tool calls, so flatten namespaced tools
+    // (including MCP) to legacy mcp__server__tool function names.
+    let flatten_for_oss = !turn_context.model_info.supports_search_tool;
+    let runtimes: Vec<PlannedRuntime> = if flatten_for_oss {
+        runtimes
+            .into_iter()
+            .map(flatten_namespaced_tool_for_oss)
+            .collect()
+    } else {
+        runtimes
+    };
     let mut specs = Vec::new();
     let mut seen_tool_names = HashSet::new();
     for runtime in &runtimes {

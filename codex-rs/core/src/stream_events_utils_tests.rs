@@ -409,3 +409,30 @@ fn completed_item_keeps_mailbox_delivery_open_for_commentary_messages() {
         &item, /*plan_mode*/ false,
     ));
 }
+
+#[test]
+fn dsml_tool_markup_becomes_a_function_call() {
+    let raw = "Need the clock.</think>\n\n<\u{FF5C}DSML\u{FF5C}tool_calls>\n<\u{FF5C}DSML\u{FF5C}invoke name=\"exec_command\">\n<\u{FF5C}DSML\u{FF5C}parameter name=\"cmd\" string=\"true\">date</\u{FF5C}DSML\u{FF5C}parameter>\n</\u{FF5C}DSML\u{FF5C}invoke>\n</\u{FF5C}DSML\u{FF5C}tool_calls>";
+    let (item, calls) = super::lift_dsml_tool_calls(assistant_output_text(raw));
+    match item {
+        ResponseItem::Message { content, .. } => {
+            let text = match &content[0] {
+                ContentItem::OutputText { text } => text.as_str(),
+                other => panic!("unexpected content {other:?}"),
+            };
+            assert_eq!(text, "Need the clock.</think>");
+            assert!(!text.contains("DSML"));
+        }
+        other => panic!("unexpected item {other:?}"),
+    }
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        ResponseItem::FunctionCall {
+            name, arguments, ..
+        } => {
+            assert_eq!(name, "exec_command");
+            assert_eq!(arguments, r#"{"cmd":"date"}"#);
+        }
+        other => panic!("unexpected call {other:?}"),
+    }
+}

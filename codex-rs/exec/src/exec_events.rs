@@ -31,6 +31,10 @@ pub enum ThreadEvent {
     /// Signals that an item has reached a terminal state—either success or failure.
     #[serde(rename = "item.completed")]
     ItemCompleted(ItemCompletedEvent),
+    /// Latest completion's context occupancy and output size.
+    /// Emitted when the server reports token usage, including mid-turn.
+    #[serde(rename = "token.usage")]
+    TokenUsage(TokenUsageEvent),
     /// Represents an unrecoverable error emitted directly by the event stream.
     #[serde(rename = "error")]
     Error(ThreadErrorEvent),
@@ -54,6 +58,28 @@ pub struct TurnCompletedEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
 pub struct TurnFailedEvent {
     pub error: ThreadErrorEvent,
+}
+
+/// Active context size and the output of the latest model completion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+pub struct TokenUsageEvent {
+    /// Tokens occupying the context window after the latest completion.
+    pub context_tokens: i64,
+    /// Model context window from the catalog, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    /// Output tokens produced by the latest completion.
+    /// Includes reasoning tokens when the server counts them inside `output_tokens`.
+    pub output_tokens: i64,
+    /// Input tokens of the latest completion.
+    pub input_tokens: i64,
+    /// Reasoning tokens reported by the server. A subset of `output_tokens` on
+    /// the Responses API; larger than `output_tokens` only when reported separately.
+    #[serde(default)]
+    pub reasoning_output_tokens: i64,
+    /// Prompt tokens served from the prefix cache on this completion.
+    #[serde(default)]
+    pub cached_input_tokens: i64,
 }
 
 /// Describes the usage of tokens during a turn.

@@ -19,6 +19,7 @@ use codex_memories_read::citations::thread_ids_from_memory_citation;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::memory_citation::MemoryCitation;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::MessagePhase;
@@ -30,6 +31,213 @@ use futures::Future;
 use tracing::debug;
 use tracing::instrument;
 use tracing::warn;
+
+const DSML_MARK: &str = "<\u{FF5C}DSML\u{FF5C}";
+const DSML_END: &str = "</\u{FF5C}DSML\u{FF5C}";
+
+struct DsmlInvoke {
+    name: String,
+    arguments: String,
+}
+
+/// Pull DeepSeek DSML tool blocks out of assistant text.
+///
+/// The Responses API on this vLLM serve leaves them as `output_text` instead
+/// of `function_call` items. The markup uses a fullwidth vertical bar (`｜`).
+fn extract_dsml_invokes(text: &str) -> (String, Vec<DsmlInvoke>) {
+    let mut cleaned = String::new();
+    let mut invokes = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&format!("{DSML_MARK}tool_calls>")) {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let close_tag = format!("{DSML_END}tool_calls>");
+        if let Some(end) = after.find(&close_tag) {
+            let block = &after[..end];
+            invokes.extend(parse_dsml_invokes(block));
+            rest = &after[end + close_tag.len()..];
+        } else {
+            cleaned.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+    let cleaned = cleaned
+        .trim()
+        .trim_matches('\n')
+        .to_string();
+    (cleaned, invokes)
+}
+
+fn parse_dsml_invokes(block: &str) -> Vec<DsmlInvoke> {
+    let mut invokes = Vec::new();
+    let open = format!("{DSML_MARK}invoke");
+    let close = format!("{DSML_END}invoke>");
+    let mut rest = block;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(header_end) = after.find('>') else {
+            break;
+        };
+        let header = &after[..header_end];
+        let body_and_rest = &after[header_end + 1..];
+        let Some(end) = body_and_rest.find(&close) else {
+            break;
+        };
+        let body = &body_and_rest[..end];
+        let name = dsml_attr(header, "name").unwrap_or_default();
+        if !name.is_empty() {
+            invokes.push(DsmlInvoke {
+                name,
+                arguments: dsml_arguments(body),
+            });
+        }
+        rest = &body_and_rest[end + close.len()..];
+    }
+    invokes
+}
+
+fn dsml_arguments(body: &str) -> String {
+    let mut args = serde_json::Map::new();
+    let open = format!("{DSML_MARK}parameter");
+    let close = format!("{DSML_END}parameter>");
+    let mut rest = body;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(header_end) = after.find('>') else {
+            break;
+        };
+        let header = &after[..header_end];
+        let value_and_rest = &after[header_end + 1..];
+        let Some(end) = value_and_rest.find(&close) else {
+            break;
+        };
+        let raw_value = value_and_rest[..end].trim();
+        let name = dsml_attr(header, "name").unwrap_or_default();
+        if !name.is_empty() {
+            let as_string = dsml_attr(header, "string").as_deref() != Some("false");
+            let value = if as_string {
+                serde_json::Value::String(raw_value.to_string())
+            } else {
+                serde_json::from_str(raw_value)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw_value.to_string()))
+            };
+            args.insert(name, value);
+        }
+        rest = &value_and_rest[end + close.len()..];
+    }
+    serde_json::Value::Object(args).to_string()
+}
+
+fn dsml_attr(header: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = header.find(&needle)? + needle.len();
+    let value = header[start..].split('"').next()?;
+    Some(value.to_string())
+}
+
+fn lift_dsml_tool_calls(item: ResponseItem) -> (ResponseItem, Vec<ResponseItem>) {
+    let ResponseItem::Message {
+        id,
+        role,
+        content,
+        phase,
+        internal_chat_message_metadata_passthrough,
+    } = item.clone()
+    else {
+        return (item, Vec::new());
+    };
+    if role != "assistant" {
+        return (item, Vec::new());
+    }
+    let mut cleaned_content = Vec::new();
+    let mut calls = Vec::new();
+    for part in content {
+        match part {
+            ContentItem::OutputText { text } | ContentItem::InputText { text } => {
+                let (cleaned, invokes) = extract_dsml_invokes(&text);
+                for invoke in invokes {
+                    calls.push(ResponseItem::FunctionCall {
+                        id: None,
+                        name: invoke.name,
+                        namespace: None,
+                        arguments: invoke.arguments,
+                        call_id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+                        internal_chat_message_metadata_passthrough: None,
+                    });
+                }
+                if !cleaned.is_empty() {
+                    cleaned_content.push(ContentItem::OutputText { text: cleaned });
+                }
+            }
+            other => cleaned_content.push(other),
+        }
+    }
+    (
+        ResponseItem::Message {
+            id,
+            role,
+            content: cleaned_content,
+            phase,
+            internal_chat_message_metadata_passthrough,
+        },
+        calls,
+    )
+}
+
+fn assistant_message_is_blank(item: &ResponseItem) -> bool {
+    match item {
+        ResponseItem::Message { role, content, .. } if role == "assistant" => content.iter().all(
+            |part| match part {
+                ContentItem::OutputText { text } | ContentItem::InputText { text } => {
+                    text.trim().is_empty()
+                }
+                _ => false,
+            },
+        ),
+        _ => false,
+    }
+}
+
+async fn queue_dsml_tool_calls(
+    ctx: &mut HandleOutputCtx,
+    output: &mut OutputItemResult,
+    calls: Vec<ResponseItem>,
+) {
+    for call_item in calls {
+        let Ok(Some(call)) = ToolRouter::build_tool_call(call_item.clone()) else {
+            continue;
+        };
+        ctx.sess
+            .input_queue
+            .accept_mailbox_delivery_for_current_turn(
+                &ctx.sess.active_turn,
+                &ctx.turn_context.sub_id,
+            )
+            .await;
+        tracing::info!(
+            thread_id = %ctx.sess.thread_id,
+            "ToolCall (DSML): {} {}",
+            call.tool_name,
+            call.payload.log_payload().into_owned()
+        );
+        record_completed_response_item(ctx.sess.as_ref(), ctx.turn_context.as_ref(), &call_item)
+            .await;
+        let cancellation_token = ctx.cancellation_token.child_token();
+        let tool_future: InFlightFuture<'static> = Box::pin(
+            ctx.tool_runtime
+                .clone()
+                .handle_tool_call(call, cancellation_token),
+        );
+        if output.tool_future.is_none() {
+            output.tool_future = Some(tool_future);
+        } else {
+            output.extra_tool_futures.push(tool_future);
+        }
+        output.needs_follow_up = true;
+    }
+}
 
 fn strip_hidden_assistant_markup(text: &str, plan_mode: bool) -> String {
     let (without_citations, _) = strip_citations(text);
@@ -196,6 +404,8 @@ pub(crate) struct OutputItemResult {
     pub last_agent_message: Option<String>,
     pub needs_follow_up: bool,
     pub tool_future: Option<InFlightFuture<'static>>,
+    /// DeepSeek sometimes emits several DSML invokes in one assistant message.
+    pub extra_tool_futures: Vec<InFlightFuture<'static>>,
 }
 
 pub(crate) struct HandleOutputCtx {
@@ -291,6 +501,13 @@ pub(crate) async fn handle_output_item_done(
 ) -> Result<OutputItemResult> {
     let mut output = OutputItemResult::default();
     let plan_mode = ctx.turn_context.mode == ModeKind::Plan;
+    // vLLM's Responses path returns DeepSeek DSML tool markup as assistant
+    // text. Lift those invokes into real function calls so the tool loop runs.
+    let (item, dsml_calls) = lift_dsml_tool_calls(item);
+    if assistant_message_is_blank(&item) && !dsml_calls.is_empty() {
+        queue_dsml_tool_calls(ctx, &mut output, dsml_calls).await;
+        return Ok(output);
+    }
 
     match ToolRouter::build_tool_call(item.clone()) {
         // The model emitted a tool call; log it, persist the item immediately, and queue the tool execution.
@@ -356,6 +573,7 @@ pub(crate) async fn handle_output_item_done(
             .await;
 
             output.last_agent_message = finalized_facts.and_then(|facts| facts.last_agent_message);
+            queue_dsml_tool_calls(ctx, &mut output, dsml_calls).await;
         }
         // The tool request should be answered directly (or was denied); push that response into the transcript.
         Err(FunctionCallError::RespondToModel(message)) => {

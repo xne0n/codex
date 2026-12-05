@@ -141,6 +141,37 @@ impl codex_extension_api::ToolLifecycleContributor for ToolLifecycleRecorder {
 }
 
 #[test]
+fn flatten_namespaced_tool_for_oss_uses_legacy_flat_name() {
+    let namespace = "mcp__ai_local_services";
+    let tool_name = "status";
+    let namespaced_name = codex_tools::ToolName::namespaced(namespace, tool_name);
+    let handler = Arc::new(TestHandler {
+        tool_name: namespaced_name.clone(),
+    }) as Arc<dyn CoreToolRuntime>;
+
+    let flattened = flatten_namespaced_tool_for_oss(handler);
+    assert_eq!(
+        flattened.tool_name(),
+        codex_tools::ToolName::plain("mcp__ai_local_services__status")
+    );
+    match flattened.spec() {
+        codex_tools::ToolSpec::Function(tool) => {
+            assert_eq!(tool.name, "mcp__ai_local_services__status");
+        }
+        other => panic!("expected flat function tool, got {other:?}"),
+    }
+
+    let plain = Arc::new(TestHandler {
+        tool_name: codex_tools::ToolName::plain("exec_command"),
+    }) as Arc<dyn CoreToolRuntime>;
+    let unchanged = flatten_namespaced_tool_for_oss(plain);
+    assert_eq!(
+        unchanged.tool_name(),
+        codex_tools::ToolName::plain("exec_command")
+    );
+}
+
+#[test]
 fn handler_looks_up_namespaced_aliases_explicitly() {
     let namespace = "mcp__codex_apps__gmail";
     let tool_name = "gmail_get_recent_emails";

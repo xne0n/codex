@@ -60,6 +60,116 @@ fn failed_turn_does_not_overwrite_output_last_message_file() {
 }
 
 #[test]
+fn agent_message_deltas_stream_cumulative_item_updated_events() {
+    let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
+
+    let delta = |text: &str| {
+        ServerNotification::AgentMessageDelta(
+            codex_app_server_protocol::AgentMessageDeltaNotification {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                item_id: "msg-1".to_string(),
+                delta: text.to_string(),
+            },
+        )
+    };
+
+    let first = processor.collect_thread_events(delta("Hello"));
+    assert_eq!(first.status, CodexStatus::Running);
+    assert_eq!(
+        first.events,
+        vec![ThreadEvent::ItemUpdated(ItemUpdatedEvent {
+            item: ExecThreadItem {
+                id: "item_0".to_string(),
+                details: ThreadItemDetails::AgentMessage(AgentMessageItem {
+                    text: "Hello".to_string(),
+                }),
+            },
+        })]
+    );
+
+    let second = processor.collect_thread_events(delta(" world"));
+    assert_eq!(
+        second.events,
+        vec![ThreadEvent::ItemUpdated(ItemUpdatedEvent {
+            item: ExecThreadItem {
+                id: "item_0".to_string(),
+                details: ThreadItemDetails::AgentMessage(AgentMessageItem {
+                    text: "Hello world".to_string(),
+                }),
+            },
+        })]
+    );
+
+    // Completion reuses the streaming exec id so consumers can reconcile the
+    // final snapshot with the streamed item.updated events.
+    let completed = processor.collect_thread_events(ServerNotification::ItemCompleted(
+        codex_app_server_protocol::ItemCompletedNotification {
+            item: ThreadItem::AgentMessage {
+                id: "msg-1".to_string(),
+                text: "Hello world".to_string(),
+                phase: None,
+                memory_citation: None,
+            },
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            completed_at_ms: 0,
+        },
+    ));
+    assert_eq!(
+        completed.events,
+        vec![ThreadEvent::ItemCompleted(ItemCompletedEvent {
+            item: ExecThreadItem {
+                id: "item_0".to_string(),
+                details: ThreadItemDetails::AgentMessage(AgentMessageItem {
+                    text: "Hello world".to_string(),
+                }),
+            },
+        })]
+    );
+}
+
+#[test]
+fn dropped_agent_message_completion_is_reconciled_at_turn_completed() {
+    let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
+
+    // Stream deltas; the standalone ItemCompleted notification is then lost
+    // (in-process delivery may drop non-terminal items under backpressure).
+    processor.collect_thread_events(ServerNotification::AgentMessageDelta(
+        codex_app_server_protocol::AgentMessageDeltaNotification {
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            item_id: "msg-1".to_string(),
+            delta: "partial".to_string(),
+        },
+    ));
+
+    let status = processor.process_server_notification(ServerNotification::TurnCompleted(
+        codex_app_server_protocol::TurnCompletedNotification {
+            thread_id: "thread-1".to_string(),
+            turn: codex_app_server_protocol::Turn {
+                id: "turn-1".to_string(),
+                items_view: codex_app_server_protocol::TurnItemsView::Full,
+                items: vec![ThreadItem::AgentMessage {
+                    id: "msg-1".to_string(),
+                    text: "partial answer".to_string(),
+                    phase: None,
+                    memory_citation: None,
+                }],
+                status: TurnStatus::Completed,
+                error: None,
+                started_at: None,
+                completed_at: Some(0),
+                duration_ms: None,
+            },
+        },
+    ));
+
+    assert_eq!(status, CodexStatus::InitiateShutdown);
+    assert_eq!(processor.final_message(), Some("partial answer"));
+}
+
+#[test]
 fn runtime_warning_emits_a_non_fatal_error_item() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
